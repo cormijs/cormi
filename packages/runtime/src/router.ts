@@ -21,6 +21,8 @@ export interface RouterOptions<M = RouteModule> {
   /** basename of the app (default `/`) */
   base?: string
   history?: HistoryType
+  /** custom `fetch` used by `fetchLoader()` (defaults to `globalThis.fetch`) */
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 }
 
 /**
@@ -118,15 +120,16 @@ export async function fetchLoader(options: {
   id: string
   request: Request
   basename?: string
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
   redirect(location: string): never
 }) {
-  const { base, id, request, basename = base } = options
+  const { base, id, request, basename = base, fetch: fetcher = globalThis.fetch } = options
   const url = new URL(request.url)
   let path = url.pathname + url.search
   const prefix = new URL(base, 'http://localhost').pathname
   if (basename !== prefix && path.startsWith(basename)) path = prefix.replace(/\/$/, '') + '/' + path.slice(basename.length).replace(/^\//, '')
   const endpoint = `${base.replace(/\/$/, '')}/${LOADER_ENDPOINT}?route=${encodeURIComponent(id)}&url=${encodeURIComponent(path)}`
-  const response = await fetch(endpoint, { signal: request.signal, headers: { accept: 'application/json' } })
+  const response = await fetcher(endpoint, { signal: request.signal, headers: { accept: 'application/json' } })
   const location = response.headers.get(REDIRECT_HEADER)
   if (location) options.redirect(location)
   if (!response.ok) throw new Response(await response.text(), { status: response.status, statusText: response.statusText })

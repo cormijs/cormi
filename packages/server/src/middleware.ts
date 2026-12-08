@@ -77,12 +77,7 @@ export function toResponse(res: ServerResponse) {
 
 /** A response whose headers a middleware can change: those of `fetch()` or `Response.redirect()` are immutable. */
 function toMutable(response: Response) {
-  try {
-    response.headers.delete('x-cormi-mut-probe')
-    return response
-  } catch {
-    return new Response(response.body, response)
-  }
+  return new Response(response.body, response)
 }
 
 function matches(path: string, pathname: string) {

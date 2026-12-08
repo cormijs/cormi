@@ -212,4 +212,134 @@ describe('deterministic single-process app testing', () => {
       await app.close()
     }
   })
+
+  it('isolates concurrent session.withFetch() calls via AsyncLocalStorage and restores globalThis.fetch', async () => {
+    const originalFetch = globalThis.fetch
+    const app = await createApp({
+      cwd: authExample,
+      clock: '2026-06-01T00:00:00.000Z',
+    })
+    try {
+      const alice = app.session()
+      const bob = app.session()
+      await alice.api.post('/api/login', { name: 'alice', password: 'cormi' })
+
+      // Interleave async work across two concurrent withFetch() scopes
+      const [aliceStatuses, bobStatuses] = await Promise.all([
+        alice.withFetch(async () => {
+          const r1 = (await fetch('/api/me')).status
+          await new Promise(resolve => setTimeout(resolve, 15))
+          const r2 = (await fetch('/api/admin/stats')).status
+          return [r1, r2]
+        }),
+        bob.withFetch(async () => {
+          await new Promise(resolve => setTimeout(resolve, 5))
+          const r1 = (await fetch('/api/me')).status
+          await new Promise(resolve => setTimeout(resolve, 15))
+          const r2 = (await fetch('/api/admin/stats')).status
+          return [r1, r2]
+        }),
+      ])
+
+      expect(aliceStatuses).toEqual([200, 200])
+      expect(bobStatuses).toEqual([401, 401])
+      expect(globalThis.fetch).toBe(originalFetch)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('supports clock: false with real system Clock and isolates multiple concurrent createApp() instances', async () => {
+    const [realApp, appA, appB] = await Promise.all([
+      createApp({ cwd: authExample, clock: false, overrides: { '@cormijs/vite': false } }),
+      createApp({
+        cwd: authExample,
+        clock: '2026-01-01T00:00:00.000Z',
+        overrides: {
+          '@cormijs/plugin-rate-limit': { config: { path: '/api/login', max: 1, window: 60_000 } },
+          '@cormijs/vite': false,
+        },
+      }),
+      createApp({
+        cwd: authExample,
+        clock: '2026-06-01T00:00:00.000Z',
+        overrides: {
+          '@cormijs/plugin-rate-limit': { config: { path: '/api/login', max: 3, window: 60_000 } },
+          '@cormijs/vite': false,
+        },
+      }),
+    ])
+
+    try {
+      expect(realApp.clock.virtual).toBe(false)
+      expect('advance' in realApp.clock).toBe(false)
+
+      const userA = appA.session()
+      const userB = appB.session()
+      await userA.api.post('/api/login', { name: 'alice', password: 'cormi' })
+      await userB.api.post('/api/login', { name: 'alice', password: 'cormi' })
+
+      // Advancing appA's clock does not affect appB's clock or session
+      await appA.clock.advance('7d')
+      expect((await userA.fetch('/api/me')).status).toBe(401)
+      expect((await userB.fetch('/api/me')).status).toBe(200)
+      expect(appB.clock.now()).toBe(Date.UTC(2026, 5, 1))
+    } finally {
+      await Promise.all([realApp.close(), appA.close(), appB.close()])
+    }
+
+    // Closing clears all pending virtual timers
+    expect(appA.clock.pending).toBe(0)
+    expect(appB.clock.pending).toBe(0)
+  })
+
+  it('enforces RFC 6265 CookieJar path boundaries, default path, domain isolation, and Max-Age precedence', async () => {
+    const { CookieJar } = await import('../src/testing.ts')
+    let now = Date.UTC(2026, 0, 1, 0, 0, 0)
+    const jar = new CookieJar(() => now)
+
+    const makeRes = (...cookies: string[]) => {
+      const headers = new Headers()
+      for (const c of cookies) headers.append('set-cookie', c)
+      return new Response(null, { headers })
+    }
+
+    // Path segment boundary: /admin must not match /administrator
+    jar.capture(makeRes('role=admin; Path=/admin'), new URL('http://localhost:8000/admin/login'))
+    expect(jar.header(new URL('http://localhost:8000/admin'))).toBe('role=admin')
+    expect(jar.header(new URL('http://localhost:8000/admin/users'))).toBe('role=admin')
+    expect(jar.header(new URL('http://localhost:8000/administrator'))).toBeUndefined()
+
+    // Default path computed from request URI when Path is omitted
+    jar.capture(makeRes('scoped=1'), new URL('http://localhost:8000/admin/users/42'))
+    expect(jar.header(new URL('http://localhost:8000/admin/users/edit'))).toBe('scoped=1; role=admin')
+    expect(jar.header(new URL('http://localhost:8000/admin'))).toBe('role=admin')
+
+    // Host-only vs Domain isolation + cross-domain rejection
+    jar.capture(
+      makeRes(
+        'host_only=1; Path=/',
+        'shared=2; Path=/; Domain=example.test',
+        'rejected=3; Path=/; Domain=other.test',
+      ),
+      new URL('https://app.example.test/login'),
+    )
+    expect(jar.header(new URL('https://app.example.test/api'))).toBe('host_only=1; shared=2')
+    expect(jar.header(new URL('https://api.example.test/api'))).toBe('shared=2')
+    expect(jar.header(new URL('https://notexample.test/api'))).toBeUndefined()
+    expect(jar.header(new URL('https://other.test/api'))).toBeUndefined()
+
+    // Secure + Max-Age takes precedence over Expires
+    jar.capture(
+      makeRes(
+        'sec=1; Path=/; Secure',
+        'ttl=a; Path=/; Max-Age=60; Expires=Wed, 01 Jan 2030 00:00:00 GMT',
+      ),
+      new URL('https://secure.example.test/'),
+    )
+    expect(jar.header(new URL('http://secure.example.test/'))).toBe('shared=2; ttl=a')
+    expect(jar.header(new URL('https://secure.example.test/'))).toBe('shared=2; sec=1; ttl=a')
+    now += 61_000
+    expect(jar.header(new URL('http://secure.example.test/'))).toBe('shared=2')
+  })
 })

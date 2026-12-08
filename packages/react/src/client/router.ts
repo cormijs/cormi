@@ -131,6 +131,7 @@ export class RouterService extends BaseRouterService<RouteModule> {
       id: route.id,
       request,
       basename: this.basename,
+      fetch: this.options.fetch,
       redirect: (location) => {
         throw redirect(location)
       },

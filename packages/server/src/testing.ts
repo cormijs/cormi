@@ -1,20 +1,80 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { type Clock, settle, start, type StartOptions, stop, type TestClock } from '@cormijs/core'
 import { type ApiClient, createApiClient, LOADER_ENDPOINT, REDIRECT_HEADER } from '@cormijs/runtime'
 import type { Context } from 'cordis'
 import './http.ts'
 
+type FetchFn = (input: string | URL | globalThis.Request, init?: RequestInit) => Promise<globalThis.Response>
+
+// Concurrency-safe AsyncLocalStorage dispatcher for `session.withFetch()`.
+// Ref-counted so `globalThis.fetch` is restored cleanly when no scopes are active.
+const fetchStorage = new AsyncLocalStorage<FetchFn>()
+let nativeFetch: typeof globalThis.fetch | undefined
+let activeFetchScopes = 0
+
+async function runWithScopedFetch<T>(fetcher: FetchFn, fn: () => Promise<T> | T): Promise<T> {
+  if (activeFetchScopes === 0) {
+    nativeFetch = globalThis.fetch
+    globalThis.fetch = ((input: any, init?: any) => {
+      const scoped = fetchStorage.getStore()
+      return scoped ? scoped(input, init) : nativeFetch!(input, init)
+    }) as typeof globalThis.fetch
+  }
+  activeFetchScopes++
+  try {
+    return await fetchStorage.run(fetcher, fn)
+  } finally {
+    activeFetchScopes--
+    if (activeFetchScopes === 0 && nativeFetch) {
+      globalThis.fetch = nativeFetch
+      nativeFetch = undefined
+    }
+  }
+}
+
 interface StoredCookie {
   name: string
   value: string
+  domain: string
+  hostOnly: boolean
   path: string
   expiresAt?: number
   secure: boolean
 }
 
+/** RFC 6265 §5.1.3 domain-matching. */
+function domainMatches(hostname: string, cookieDomain: string): boolean {
+  const host = hostname.toLowerCase()
+  const domain = cookieDomain.toLowerCase()
+  if (host === domain) return true
+  // IP addresses only match exactly
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) return false
+  return host.endsWith(`.${domain}`)
+}
+
+/** RFC 6265 §5.1.4 default-path calculation from the request URI path. */
+function defaultPath(requestPath: string): string {
+  if (!requestPath || !requestPath.startsWith('/')) return '/'
+  const lastSlash = requestPath.lastIndexOf('/')
+  if (lastSlash <= 0) return '/'
+  return requestPath.slice(0, lastSlash)
+}
+
+/** RFC 6265 §5.1.4 path-matching with segment boundary check. */
+function pathMatches(requestPath: string, cookiePath: string): boolean {
+  if (requestPath === cookiePath) return true
+  if (!requestPath.startsWith(cookiePath)) return false
+  if (cookiePath.endsWith('/')) return true
+  return requestPath[cookiePath.length] === '/'
+}
+
+const DEFAULT_ORIGIN = new URL('http://localhost:8000')
+
 /**
- * Clock-aware in-memory cookie jar for deterministic single-process tests.
- * Advancing `app.clock` expires cookies on the client side in lockstep with
- * server-side session and cache TTLs.
+ * RFC 6265-compliant, clock-aware in-memory cookie jar for deterministic
+ * single-process tests. Supports host-only vs `Domain` isolation, default-path
+ * computation, path boundary matching, `Secure`, `Max-Age` priority over
+ * `Expires`, and lockstep expiration with `app.clock`.
  */
 export class CookieJar {
   private _store = new Map<string, StoredCookie>()
@@ -30,12 +90,14 @@ export class CookieJar {
     }
   }
 
-  /** Record any `Set-Cookie` headers from a response. */
-  capture(response: Response): void {
+  /** Record any `Set-Cookie` headers from a response for `requestUrl`. */
+  capture(response: Response, requestUrl: URL = DEFAULT_ORIGIN): void {
     const rawCookies = typeof response.headers.getSetCookie === 'function'
       ? response.headers.getSetCookie()
       : []
     const now = this._now()
+    const requestHost = requestUrl.hostname.toLowerCase()
+
     for (const header of rawCookies) {
       const parts = header.split(';').map(part => part.trim()).filter(Boolean)
       if (!parts.length) continue
@@ -45,34 +107,51 @@ export class CookieJar {
       const value = parts[0].slice(eq + 1).trim()
       if (!name) continue
 
-      let path = '/'
-      let expiresAt: number | undefined
+      let path: string | undefined
+      let domainAttr: string | undefined
+      let maxAgeExpiresAt: number | undefined
+      let expiresAttrAt: number | undefined
       let secure = false
 
       for (const attr of parts.slice(1)) {
         const attrEq = attr.indexOf('=')
         const attrName = (attrEq < 0 ? attr : attr.slice(0, attrEq)).trim().toLowerCase()
         const attrValue = attrEq < 0 ? '' : attr.slice(attrEq + 1).trim()
-        if (attrName === 'path' && attrValue) {
+        if (attrName === 'path' && attrValue.startsWith('/')) {
           path = attrValue
+        } else if (attrName === 'domain' && attrValue) {
+          domainAttr = attrValue.replace(/^\.+/, '').toLowerCase()
         } else if (attrName === 'max-age') {
           const seconds = Number(attrValue)
           if (Number.isFinite(seconds)) {
-            expiresAt = seconds <= 0 ? now : now + seconds * 1000
+            maxAgeExpiresAt = seconds <= 0 ? now : now + seconds * 1000
           }
-        } else if (attrName === 'expires' && expiresAt === undefined) {
+        } else if (attrName === 'expires') {
           const ts = Date.parse(attrValue)
-          if (Number.isFinite(ts)) expiresAt = ts
+          if (Number.isFinite(ts)) expiresAttrAt = ts
         } else if (attrName === 'secure') {
           secure = true
         }
       }
 
-      const key = `${path}\0${name}`
+      // RFC 6265 §5.3: reject Domain attributes that do not domain-match the request host
+      let domain = requestHost
+      let hostOnly = true
+      if (domainAttr) {
+        if (!domainMatches(requestHost, domainAttr)) continue
+        domain = domainAttr
+        hostOnly = false
+      }
+
+      const resolvedPath = path ?? defaultPath(requestUrl.pathname)
+      // RFC 6265 §5.3: Max-Age takes precedence over Expires
+      const expiresAt = maxAgeExpiresAt !== undefined ? maxAgeExpiresAt : expiresAttrAt
+      const key = `${domain}\0${resolvedPath}\0${name}`
+
       if (expiresAt !== undefined && expiresAt <= now) {
         this._store.delete(key)
       } else {
-        this._store.set(key, { name, value, path, expiresAt, secure })
+        this._store.set(key, { name, value, domain, hostOnly, path: resolvedPath, expiresAt, secure })
       }
     }
   }
@@ -80,20 +159,32 @@ export class CookieJar {
   /** Build the `Cookie` request header for a target URL, or `undefined` if none match. */
   header(url: URL): string | undefined {
     this._prune()
-    const pairs: string[] = []
+    const host = url.hostname.toLowerCase()
+    const matched: StoredCookie[] = []
     for (const cookie of this._store.values()) {
       if (cookie.secure && url.protocol !== 'https:') continue
-      if (!url.pathname.startsWith(cookie.path)) continue
-      pairs.push(`${cookie.name}=${cookie.value}`)
+      if (cookie.hostOnly ? host !== cookie.domain : !domainMatches(host, cookie.domain)) continue
+      if (!pathMatches(url.pathname, cookie.path)) continue
+      matched.push(cookie)
     }
-    return pairs.length ? pairs.join('; ') : undefined
+    if (!matched.length) return undefined
+    // RFC 6265 §5.4: cookies with longer paths are listed first
+    matched.sort((a, b) => b.path.length - a.path.length)
+    return matched.map(cookie => `${cookie.name}=${cookie.value}`).join('; ')
   }
 
-  /** Read a single non-expired cookie value by name. */
-  get(name: string): string | undefined {
+  /** Read a single non-expired cookie value by name (optionally scoped to a URL). */
+  get(name: string, url?: URL): string | undefined {
     this._prune()
+    const host = url?.hostname.toLowerCase()
     for (const cookie of this._store.values()) {
-      if (cookie.name === name) return cookie.value
+      if (cookie.name !== name) continue
+      if (url) {
+        if (cookie.secure && url.protocol !== 'https:') continue
+        if (cookie.hostOnly ? host !== cookie.domain : !domainMatches(host!, cookie.domain)) continue
+        if (!pathMatches(url.pathname, cookie.path)) continue
+      }
+      return cookie.value
     }
     return undefined
   }
@@ -155,7 +246,7 @@ export interface VisitOptions {
 }
 
 export interface TestSession {
-  /** Clock-aware cookie jar for this simulated client. */
+  /** RFC 6265-compliant, clock-aware cookie jar for this simulated client. */
   readonly cookies: CookieJar
   /** Stateful in-process `fetch` that automatically sends and captures cookies. */
   fetch(input: string | URL | globalThis.Request, init?: RequestInit): Promise<globalThis.Response>
@@ -172,8 +263,8 @@ export interface TestSession {
    */
   loader<T = any>(routeId: string, url?: string, base?: string): Promise<TestLoaderResult<T>>
   /**
-   * Run client-side code (e.g. React Router loaders, `fetchLoader`, `@cormijs/plugin-request`)
-   * with `globalThis.fetch` temporarily bound to `session.fetch`.
+   * Run client-side code that calls bare `fetch()` with `globalThis.fetch`
+   * scoped to `session.fetch` via `AsyncLocalStorage` (safe under concurrency).
    */
   withFetch<T>(fn: () => Promise<T> | T): Promise<T>
 }
@@ -185,10 +276,7 @@ export interface CreateAppOptions extends Omit<StartOptions, 'cwd' | 'mode'> {
 
 export interface TestApp {
   readonly ctx: Context
-  /**
-   * Deterministic virtual clock for this app instance (created by default in
-   * `test` mode unless `clock: false` was passed).
-   */
+  /** Deterministic virtual clock for this app instance. */
   readonly clock: TestClock
   /** Send a stateless HTTP request to the app in-process, without binding a port. */
   fetch(input: string | URL | globalThis.Request, init?: RequestInit): Promise<globalThis.Response>
@@ -200,12 +288,20 @@ export interface TestApp {
   close(): Promise<void>
 }
 
+/** Returned by `createApp({ clock: false })` when using the real system clock. */
+export interface RealClockTestApp extends Omit<TestApp, 'clock'> {
+  /** Real system clock (`virtual === false`). */
+  readonly clock: Clock
+}
+
 /**
  * Load a Cormi app in `test` mode for deterministic single-process testing
  * (`app.fetch()`, `app.session()`, `app.clock.advance()`), without starting a
  * dev server, binding a network port, or spawning external containers.
  */
-export async function createApp(options: CreateAppOptions = {}): Promise<TestApp> {
+export function createApp(options: CreateAppOptions & { clock: false }): Promise<RealClockTestApp>
+export function createApp(options?: CreateAppOptions & { clock?: Exclude<CreateAppOptions['clock'], false> }): Promise<TestApp>
+export async function createApp(options: CreateAppOptions = {}): Promise<TestApp | RealClockTestApp> {
   const ctx = await start({
     cwd: options.cwd ?? process.cwd(),
     mode: 'test',
@@ -228,13 +324,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<TestApp
     return server.fetch(input, init)
   }
 
-  const clock = ctx.clock as TestClock
-
   const createSession = (sessionOptions: TestSessionOptions = {}): TestSession => {
     const origin = sessionOptions.origin ?? 'http://localhost:8000'
-    const cookies = new CookieJar(() => (ctx.clock as Clock).now())
+    const cookies = new CookieJar(() => ctx.clock.now())
 
-    const sessionFetch = async (input: string | URL | globalThis.Request, init?: RequestInit) => {
+    const sessionFetch: FetchFn = async (input, init) => {
       const url = input instanceof globalThis.Request
         ? new URL(input.url)
         : new URL(String(input), origin)
@@ -256,7 +350,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<TestApp
         ? await dispatch(new globalThis.Request(input, { ...init, headers }))
         : await dispatch(url, { ...init, headers })
 
-      cookies.capture(response)
+      cookies.capture(response, url)
       return response
     }
 
@@ -315,14 +409,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<TestApp
       return { status: response.status, data, response }
     }
 
-    const withFetch = async <T>(fn: () => Promise<T> | T): Promise<T> => {
-      const previous = globalThis.fetch
-      globalThis.fetch = sessionFetch as typeof globalThis.fetch
-      try {
-        return await fn()
-      } finally {
-        globalThis.fetch = previous
-      }
+    const withFetch = <T>(fn: () => Promise<T> | T): Promise<T> => {
+      return runWithScopedFetch(sessionFetch, fn)
     }
 
     return { cookies, fetch: sessionFetch, api, visit, loader, withFetch }
@@ -330,7 +418,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<TestApp
 
   return {
     ctx,
-    clock,
+    clock: ctx.clock,
     fetch: dispatch,
     api: createApiClient({ fetch: dispatch }),
     session: createSession,

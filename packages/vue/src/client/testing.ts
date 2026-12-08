@@ -11,8 +11,6 @@ export interface TestClientOptions extends RouterOptions {
   initialPath?: string
   /** Origin for URLs passed to loaders (default `'http://localhost:8000'`). */
   origin?: string
-  /** Custom `fetch` wired to an in-process `TestSession['fetch']` or `TestApp['fetch']`. */
-  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
   /** Optional browser-side Cordis plugins (e.g. `src/app.ts`) to mount on the client context. */
   plugins?: Array<Plugin | [Plugin, any?]>
 }
@@ -33,7 +31,7 @@ export interface TestClient {
   readonly location: TestClientLocation
   /** Current route `loaderData` map keyed by route id. */
   readonly loaderData: LoaderData
-  /** Navigate to a new path, running `clientLoader` and server `loader` via the in-process `fetch`. */
+  /** Navigate to a new path, running `clientLoader` and server `loader` via the injected `fetch`. */
   navigate(to: string): Promise<void>
   /** Re-run active route loaders (e.g. after login/logout or `app.clock.advance()`). */
   revalidate(): Promise<void>
@@ -41,20 +39,6 @@ export interface TestClient {
   render(): Promise<string>
   /** Dispose client Cordis plugins. */
   dispose(): Promise<void>
-}
-
-async function withFetch<T>(
-  customFetch: TestClientOptions['fetch'],
-  fn: () => Promise<T>,
-): Promise<T> {
-  if (!customFetch) return fn()
-  const previous = globalThis.fetch
-  globalThis.fetch = customFetch as typeof globalThis.fetch
-  try {
-    return await fn()
-  } finally {
-    globalThis.fetch = previous
-  }
 }
 
 function toLocation(fullPath: string, origin: string): TestClientLocation {
@@ -71,12 +55,14 @@ function toLocation(fullPath: string, origin: string): TestClientLocation {
  * Mount a Cormi Vue app's browser-side Cordis Context and Vue Router
  * (`createMemoryHistory`) inside Node for deterministic single-process
  * full-stack testing alongside `createApp()` and `app.session()`.
+ *
+ * Custom `fetch` is injected directly into `RouterService` / `fetchLoader`
+ * without mutating `globalThis.fetch`, so multiple clients can run concurrently.
  */
 export async function createTestClient(options: TestClientOptions): Promise<TestClient> {
   const {
     initialPath = '/',
     origin = 'http://localhost:8000',
-    fetch: customFetch,
     plugins = [],
     ...routerOptions
   } = options
@@ -102,10 +88,8 @@ export async function createTestClient(options: TestClientOptions): Promise<Test
     ctx.emit('router/change', { pathname: loc.pathname, search: loc.search, hash: loc.hash }, 'PUSH')
   })
 
-  await withFetch(customFetch, async () => {
-    await router.push(initialPath)
-    await router.isReady()
-  })
+  await router.push(initialPath)
+  await router.isReady()
 
   return {
     ctx,
@@ -117,15 +101,11 @@ export async function createTestClient(options: TestClientOptions): Promise<Test
       return data
     },
     async navigate(to: string) {
-      await withFetch(customFetch, async () => {
-        await router.push(to)
-      })
+      await router.push(to)
     },
     async revalidate() {
       const current = router.currentRoute.value.fullPath
-      await withFetch(customFetch, async () => {
-        await router.replace({ path: current, force: true })
-      })
+      await router.replace({ path: current, force: true })
     },
     async render() {
       const app = createVueApp(ctx, data, true)

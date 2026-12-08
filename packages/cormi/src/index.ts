@@ -27,6 +27,7 @@ export {
   Pages,
   Proxy,
   type ProxyOptions,
+  type RealClockTestApp,
   renderApiTypes,
   type RequestContext,
   scanServerCode,

@@ -9,8 +9,6 @@ import type { RouterOptions } from './router.ts'
 export interface TestClientOptions extends RouterOptions {
   /** Initial route path to navigate to (default `'/'`). */
   initialPath?: string
-  /** Custom `fetch` wired to an in-process `TestSession['fetch']` or `TestApp['fetch']`. */
-  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
   /** Optional browser-side Cordis plugins (e.g. `src/app.tsx`) to mount on the client context. */
   plugins?: Array<Plugin | [Plugin, any?]>
 }
@@ -24,7 +22,7 @@ export interface TestClient {
   readonly location: ReturnType<typeof createMemoryRouter>['state']['location']
   /** Current route `loaderData` map keyed by route id. */
   readonly loaderData: Record<string, any>
-  /** Navigate to a new path, running `clientLoader` and server `loader` via the in-process `fetch`. */
+  /** Navigate to a new path, running `clientLoader` and server `loader` via the injected `fetch`. */
   navigate(to: string): Promise<void>
   /** Re-run active route loaders (e.g. after login/logout or `app.clock.advance()`). */
   revalidate(): Promise<void>
@@ -34,27 +32,16 @@ export interface TestClient {
   dispose(): Promise<void>
 }
 
-async function withFetch<T>(
-  customFetch: TestClientOptions['fetch'],
-  fn: () => Promise<T>,
-): Promise<T> {
-  if (!customFetch) return fn()
-  const previous = globalThis.fetch
-  globalThis.fetch = customFetch as typeof globalThis.fetch
-  try {
-    return await fn()
-  } finally {
-    globalThis.fetch = previous
-  }
-}
-
 /**
  * Mount a Cormi React app's browser-side Cordis Context and React Router
  * (`createMemoryRouter`) inside Node for deterministic single-process
  * full-stack testing alongside `createApp()` and `app.session()`.
+ *
+ * Custom `fetch` is injected directly into `RouterService` / `fetchLoader`
+ * without mutating `globalThis.fetch`, so multiple clients can run concurrently.
  */
 export async function createTestClient(options: TestClientOptions): Promise<TestClient> {
-  const { initialPath = '/', fetch: customFetch, plugins = [], ...routerOptions } = options
+  const { initialPath = '/', plugins = [], ...routerOptions } = options
   const ctx = new Context({ ...routerOptions, history: 'memory' })
 
   const fibers = plugins.map((entry) => {
@@ -72,20 +59,18 @@ export async function createTestClient(options: TestClientOptions): Promise<Test
     ctx.emit('router/change', state.location, state.historyAction)
   })
 
-  await withFetch(customFetch, async () => {
-    await new Promise<void>((resolve) => {
-      const stop = router.subscribe((state) => {
-        if (state.initialized && state.navigation.state === 'idle') {
-          stop()
-          resolve()
-        }
-      })
-      router.initialize()
-      if (router.state.initialized && router.state.navigation.state === 'idle') {
+  await new Promise<void>((resolve) => {
+    const stop = router.subscribe((state) => {
+      if (state.initialized && state.navigation.state === 'idle') {
         stop()
         resolve()
       }
     })
+    router.initialize()
+    if (router.state.initialized && router.state.navigation.state === 'idle') {
+      stop()
+      resolve()
+    }
   })
   ctx.emit('router/change', router.state.location, router.state.historyAction)
 
@@ -99,14 +84,10 @@ export async function createTestClient(options: TestClientOptions): Promise<Test
       return router.state.loaderData
     },
     async navigate(to: string) {
-      await withFetch(customFetch, async () => {
-        await router.navigate(to)
-      })
+      await router.navigate(to)
     },
     async revalidate() {
-      await withFetch(customFetch, async () => {
-        await router.revalidate()
-      })
+      await router.revalidate()
     },
     render() {
       return renderToStaticMarkup(
