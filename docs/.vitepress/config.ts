@@ -60,6 +60,7 @@ export default defineConfig({
           items: [
             { text: 'cormi.yml', link: '/guide/config' },
             { text: '命令行', link: '/guide/cli' },
+            { text: '确定性测试', link: '/guide/testing' },
             { text: '常用任务手册（Recipes）', link: '/guide/recipes' },
             { text: '构建与部署', link: '/guide/deploy' },
             { text: '控制台与工作区', link: '/guide/console' },

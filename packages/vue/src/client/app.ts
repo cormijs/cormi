@@ -79,7 +79,7 @@ export class AppService extends BaseAppService {
   }
 }
 
-export const cordisKey: InjectionKey<Context> = Symbol('cordis')
+export const cordisKey: InjectionKey<Context> = Symbol.for('cormi.cordis')
 
 /** The context of the app. */
 export function useCordis(): Context {

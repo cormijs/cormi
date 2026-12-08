@@ -22,4 +22,5 @@ export {
   unwrapExports,
 } from '@cormijs/runtime'
 export { type HistoryType, RouterService, type RouterOptions } from './router.ts'
+export { createTestClient, type TestClient, type TestClientOptions } from './testing.tsx'
 export type * from './types.ts'

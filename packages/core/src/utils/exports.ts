@@ -1,20 +1,30 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { extname } from 'node:path'
 import { init, parse } from 'es-module-lexer'
 import { transformSync } from 'esbuild'
 
-const cache = new Map<string, { content: string; exports: string[] }>()
+const cache = new Map<string, { mtimeMs?: number; size?: number; content: string; exports: string[] }>()
 
 /** Named exports of a JS / TS module, found statically (es-module-lexer after an esbuild transform). */
 export async function getModuleExports(opts: { file: string; content?: string }): Promise<string[]> {
   let content = opts.content
-  try {
-    content ??= readFileSync(opts.file, 'utf8')
-  } catch {
-    // the file was removed between the scan and this read
-    return []
-  }
+  let mtimeMs: number | undefined
+  let size: number | undefined
   const cached = cache.get(opts.file)
+  if (content === undefined) {
+    try {
+      const stats = statSync(opts.file)
+      mtimeMs = stats.mtimeMs
+      size = stats.size
+      if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+        return cached.exports
+      }
+      content = readFileSync(opts.file, 'utf8')
+    } catch {
+      // the file was removed between the scan and this read
+      return []
+    }
+  }
   if (cached?.content === content) return cached.exports
   await init
   const ext = extname(opts.file).slice(1)
@@ -26,6 +36,6 @@ export async function getModuleExports(opts: { file: string; content?: string })
   } catch {
     return []
   }
-  cache.set(opts.file, { content, exports })
+  cache.set(opts.file, { mtimeMs, size, content, exports })
   return exports
 }

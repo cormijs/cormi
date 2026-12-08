@@ -98,8 +98,11 @@ interface ApiRoute {
   path: string
   file: string
   match: MatchFunction<Params>
+  isStatic: boolean
   module?: ApiModule
   fiber?: Fiber
+  info?: ApiRouteInfo
+  allowHeader?: string
   /** the module could not be loaded */
   error?: unknown
 }
@@ -267,10 +270,12 @@ export async function ApiRoutes(ctx: Context, config: ApiRoutes.Config) {
     reload = () => reloader.invalidate()
   }
   let routes: ApiRoute[] = []
+  let staticRoutes = new Map<string, ApiRoute>()
+  let dynamicRoutes: ApiRoute[] = []
   let fibers: Fiber[] = []
   ctx.effect(() => {
     apps.set(cormi.cwd, () => routes.map(describeRoute))
-    appModules.set(cormi.cwd, () => routes.filter(route => route.module && !route.error).map(route => ({ path: route.path, file: route.file, module: route.module! })))
+    appModules.set(cormi.cwd, () => routes.filter(route => route.module && !route.error).map(route => route.info!))
     return () => {
       apps.delete(cormi.cwd)
       appModules.delete(cormi.cwd)
@@ -290,11 +295,16 @@ export async function ApiRoutes(ctx: Context, config: ApiRoutes.Config) {
       }
     }
 
-    const found: ApiRoute[] = code.routes.map(route => ({ ...route, match: match(route.path, { decode: decodeURIComponent }) }))
-    for (const route of found) {
+    const found: ApiRoute[] = code.routes.map((route) => {
+      const isStatic = !/[:*({?+[]/.test(route.path)
+      return { ...route, isStatic, match: match(route.path, { decode: decodeURIComponent }) }
+    })
+    await Promise.all(found.map(async (route) => {
       try {
         const module: ApiModule = await importModule(route.file)
         route.module = module
+        route.info = { path: route.path, file: route.file, module }
+        route.allowHeader = Object.keys(module).filter(key => /^[A-Z]+$/.test(key) && typeof module[key] === 'function').join(', ')
         // a route is a plugin: its handlers run with the services it injects
         route.fiber = ctx.plugin({ name: `api ${route.path}`, inject: getInject(module), apply: () => {} })
         fibers.push(route.fiber)
@@ -302,10 +312,18 @@ export async function ApiRoutes(ctx: Context, config: ApiRoutes.Config) {
         route.error = error
         ctx.logger('server').error(error)
       }
-    }
+    }))
     // fewer parameters first, so `/api/users/me` wins over `/api/users/:id`
     const params = (path: string) => path.match(/[:*]/g)?.length ?? 0
     routes = found.sort((a, b) => params(a.path) - params(b.path) || b.path.length - a.path.length)
+    const nextStatic = new Map<string, ApiRoute>()
+    const nextDynamic: ApiRoute[] = []
+    for (const route of routes) {
+      if (route.isStatic) nextStatic.set(route.path, route)
+      else nextDynamic.push(route)
+    }
+    staticRoutes = nextStatic
+    dynamicRoutes = nextDynamic
     ctx.emit('api/update')
   }
 
@@ -313,6 +331,8 @@ export async function ApiRoutes(ctx: Context, config: ApiRoutes.Config) {
     const disposing = fibers
     fibers = []
     routes = []
+    staticRoutes = new Map()
+    dynamicRoutes = []
     await Promise.all(disposing.map(fiber => fiber.dispose()))
   }
 
@@ -349,13 +369,29 @@ export async function ApiRoutes(ctx: Context, config: ApiRoutes.Config) {
     }, 'watch server code')
   }
 
+  const EMPTY_PARAMS: Params = Object.freeze({})
+
   ctx.inject(['server'], (ctx) => {
     ctx.server.all(`${config.prefix}{/*rest}`, async (req, res, next) => {
       apiRequests.add(req._req)
-      const { pathname } = new URL(req.url, 'http://localhost')
-      for (const route of routes) {
-        const matched = route.match(pathname)
-        if (!matched) continue
+      const rawUrl = req.url
+      const qIndex = rawUrl.indexOf('?')
+      const pathname = qIndex < 0 ? rawUrl : rawUrl.slice(0, qIndex)
+
+      let route = staticRoutes.get(pathname)
+      let params: Params = EMPTY_PARAMS
+      if (!route) {
+        for (const candidate of dynamicRoutes) {
+          const matched = candidate.match(pathname)
+          if (matched) {
+            route = candidate
+            params = matched.params
+            break
+          }
+        }
+      }
+
+      if (route) {
         if (route.error || !route.module || !route.fiber) {
           const message = ctx.cormi.mode === 'dev' ? String((route.error as Error)?.stack ?? route.error) : 'Internal Server Error'
           return new Response(message, { status: 500 })
@@ -363,16 +399,15 @@ export async function ApiRoutes(ctx: Context, config: ApiRoutes.Config) {
         const { module, fiber } = route
         const handler = module[req.method] ?? (req.method === 'HEAD' ? module.GET : undefined) ?? module.default
         if (typeof handler !== 'function') {
-          const methods = Object.keys(module).filter(key => /^[A-Z]+$/.test(key) && typeof module[key] === 'function')
-          return new Response(null, { status: 405, headers: { allow: methods.join(', ') } })
+          return new Response(null, { status: 405, headers: { allow: route.allowHeader ?? '' } })
         }
         if (fiber.state !== ACTIVE) {
           const missing = Object.keys(fiber.inject).filter(name => !fiber.ctx.get(name as any))
           return Response.json({ error: `the route waits for ${missing.join(', ') || 'its services'}` }, { status: 503, headers: { 'retry-after': '1' } })
         }
         const { request, state, ip } = getRequestContext(req)
-        const context: ApiContext = { params: matched.params, ctx: fiber.ctx, state, ip }
-        const denied = await ctx.serial('api/request', { path: route.path, file: route.file, module }, request, context)
+        const context: ApiContext = { params, ctx: fiber.ctx, state, ip }
+        const denied = await ctx.serial('api/request', route.info!, request, context)
         if (denied) return denied
         const result = await (handler as ApiHandler)(request, context)
         const response = result instanceof Response

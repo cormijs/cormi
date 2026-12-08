@@ -11,6 +11,7 @@ export {
   type ApiRouteInfo,
   type ApiRouteStatus,
   ApiRoutes,
+  CookieJar,
   type CookieOptions,
   createApp,
   type CreateAppOptions,
@@ -26,6 +27,7 @@ export {
   Pages,
   Proxy,
   type ProxyOptions,
+  type RealClockTestApp,
   renderApiTypes,
   type RequestContext,
   scanServerCode,
@@ -37,7 +39,12 @@ export {
   type State,
   Static,
   type TestApp,
+  type TestLoaderResult,
+  type TestPage,
+  type TestSession,
+  type TestSessionOptions,
   toRequest,
+  type VisitOptions,
 } from '@cormijs/server'
 export {
   api,

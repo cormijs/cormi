@@ -2,9 +2,8 @@ import { IncomingMessage, ServerResponse as NodeServerResponse } from 'node:http
 import { Socket } from 'node:net'
 import { Readable } from 'node:stream'
 import Server, * as pluginServer from '@cordisjs/plugin-server'
-import { settle, start, type StartOptions, stop } from '@cormijs/core'
 import type { TypedResponse } from '@cormijs/runtime'
-import { type Context, Service } from 'cordis'
+import { Service } from 'cordis'
 import { setRequestContext, type State, toResponse } from './middleware.ts'
 
 const { Request: CordisRequest, Response: CordisResponse, ValidationError } = pluginServer as any
@@ -85,49 +84,6 @@ Server.prototype.fetch = async function (this: Server, input: string | URL | glo
     }
   }
   return toResponse(res)
-}
-
-export interface CreateAppOptions extends Omit<StartOptions, 'cwd' | 'mode'> {
-  /** root directory of the app (default `process.cwd()`) */
-  cwd?: string
-}
-
-export interface TestApp {
-  readonly ctx: Context
-  /** Send an HTTP request to the app in-process, without starting a server or binding a port. */
-  fetch(input: string | URL | globalThis.Request, init?: RequestInit): Promise<globalThis.Response>
-  /** Dispose the app and its services. */
-  close(): Promise<void>
-}
-
-/**
- * Load a Cormi app in `test` mode for in-process testing (`await app.fetch(request)`),
- * without starting a dev server or binding a network port.
- */
-export async function createApp(options: CreateAppOptions = {}): Promise<TestApp> {
-  const ctx = await start({
-    cwd: options.cwd ?? process.cwd(),
-    mode: 'test',
-    logger: options.logger ?? false,
-    config: options.config,
-  })
-  try {
-    await settle(ctx)
-  } catch (error) {
-    await stop(ctx)
-    throw error
-  }
-  return {
-    ctx,
-    fetch(input, init) {
-      const server = ctx.get('server')
-      if (!server) throw new Error('ctx.server is not available: is @cormijs/preset in cormi.yml?')
-      return server.fetch(input, init)
-    },
-    close() {
-      return stop(ctx)
-    },
-  }
 }
 
 /** Create a JSON `Response` that preserves the compile-time type of `data` and `status`. */

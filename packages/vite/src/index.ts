@@ -38,6 +38,7 @@ export class Vite extends Service implements Bundler {
   devServer: ViteDevServer | undefined
 
   private _devTask: Promise<ViteDevServer | undefined> | undefined
+  private _testServer: Promise<ViteDevServer> | undefined
   private _serverEntry: Promise<any> | undefined
   /** inputs of client builds besides the app's entry, by name */
   inputs = new Map<string, string>()
@@ -57,10 +58,12 @@ export class Vite extends Service implements Bundler {
     return this.ctx.cormi.mode !== 'dev' || !!this.devServer
   }
 
-  /** The assets of an entry module: the module itself in dev mode, its built chunks otherwise. */
+  /** The assets of an entry module: the module itself in dev/test mode, its built chunks otherwise. */
   async assets(file: string): Promise<EntryAssets> {
     const entry = winPath(relative(this.ctx.cormi.cwd, file))
-    if (this.ctx.cormi.mode === 'dev') return { js: [this.config.publicPath + entry], css: [], preload: [] }
+    if (this.ctx.cormi.mode === 'dev' || this.ctx.cormi.mode === 'test') {
+      return { js: [this.config.publicPath + entry], css: [], preload: [] }
+    }
     const manifest: Manifest = JSON.parse(await readFile(join(this.outDir, '.vite/manifest.json'), 'utf8'))
     return getEntryAssets(manifest, entry, this.config.publicPath)
   }
@@ -159,16 +162,56 @@ export class Vite extends Service implements Bundler {
     return config
   }
 
-  /** Load a module through the dev server (dev mode only); waits for a restarting server. */
+  /** Load a module through Vite's SSR transform pipeline (dev and test modes). */
   async ssrLoadModule(file: string) {
+    if (this.ctx.cormi.mode === 'test') {
+      const server = await this._getTestServer()
+      return server.ssrLoadModule(file)
+    }
     const server = await this._devTask
     if (!server) throw new Error('the dev server is not running')
     return server.ssrLoadModule(file)
   }
 
-  /** The server entry of the app: from the dev server in dev mode, from the build output otherwise. */
+  /** Lazily create a portless, HMR-disabled Vite server in `test` mode for SSR/JSX/alias loading. */
+  private _getTestServer(): Promise<ViteDevServer> {
+    return this._testServer ??= (async () => {
+      await idle(this.ctx)
+      await this.ctx.app.flush()
+      const config = await this.resolveConfig({ command: 'serve' })
+      const server = await createServer(mergeConfig(config, {
+        appType: 'custom',
+        server: { middlewareMode: true, hmr: false, ws: false },
+        optimizeDeps: { noDiscovery: true, include: [] },
+        ssr: {
+          external: [
+            'react',
+            'react-dom',
+            'react-router',
+            '@cormijs/react/client',
+            'vue',
+            'vue/server-renderer',
+            'vue-router',
+            '@cormijs/vue/client',
+            '@cormijs/runtime',
+          ],
+        },
+      } satisfies InlineConfig))
+      this.ctx.effect(() => () => {
+        this._testServer = undefined
+        this._serverEntry = undefined
+        return server.close()
+      }, 'vite test server')
+      return server
+    })()
+  }
+
+  /** The server entry of the app: from Vite in dev/test mode, from the build output otherwise. */
   loadServerEntry(): Promise<any> {
     if (this.ctx.cormi.mode === 'dev') return this.ssrLoadModule(this.ctx.app.serverEntry)
+    if (this.ctx.cormi.mode === 'test') {
+      return this._serverEntry ??= this.ssrLoadModule(this.ctx.app.serverEntry)
+    }
     return this._serverEntry ??= import(/* @vite-ignore */ pathToFileURL(join(this.outDir, 'server/server.mjs')).href)
   }
 

@@ -20,7 +20,7 @@ export interface RouterOptions extends BaseRouterOptions<RouteModule> {}
 /** The data of the loaders of a router's current routes, by route id. */
 export type LoaderData = Record<string, unknown>
 
-export const loaderDataKey: InjectionKey<LoaderData> = Symbol('loader data')
+export const loaderDataKey: InjectionKey<LoaderData> = Symbol.for('cormi.loaderData')
 
 /** A redirect, returned or thrown by a loader: `return redirect('/login')`. */
 export function redirect(location: string, status = 302) {
@@ -188,6 +188,7 @@ export class RouterService extends BaseRouterService<RouteModule> {
           id,
           request,
           basename: this.basename,
+          fetch: this.options.fetch,
           redirect: (location) => {
             throw new Redirect(location)
           },
