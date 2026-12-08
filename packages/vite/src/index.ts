@@ -183,7 +183,19 @@ export class Vite extends Service implements Bundler {
         appType: 'custom',
         server: { middlewareMode: true, hmr: false, ws: false },
         optimizeDeps: { noDiscovery: true, include: [] },
-        ssr: { external: ['react', 'react-dom', 'react-router', '@cormijs/react/client', '@cormijs/runtime'] },
+        ssr: {
+          external: [
+            'react',
+            'react-dom',
+            'react-router',
+            '@cormijs/react/client',
+            'vue',
+            'vue/server-renderer',
+            'vue-router',
+            '@cormijs/vue/client',
+            '@cormijs/runtime',
+          ],
+        },
       } satisfies InlineConfig))
       this.ctx.effect(() => () => {
         this._testServer = undefined
