@@ -38,9 +38,12 @@ export {
   type State,
   Static,
   type TestApp,
+  type TestLoaderResult,
+  type TestPage,
   type TestSession,
   type TestSessionOptions,
   toRequest,
+  type VisitOptions,
 } from '@cormijs/server'
 export {
   api,

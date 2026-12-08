@@ -164,4 +164,52 @@ describe('deterministic single-process app testing', () => {
       await app.close()
     }
   })
+
+  it('renders SSR pages, follows loader redirects, and expires sessions across page visits', async () => {
+    const app = await createApp({
+      cwd: authExample,
+      clock: '2026-06-01T00:00:00.000Z',
+    })
+    try {
+      const user = app.session()
+
+      // Visiting /admin while signed out follows the server loader redirect to /login
+      const redirected = await user.visit('/admin')
+      expect(redirected.redirects).toEqual(['/login'])
+      expect(redirected.url).toBe('/login')
+      expect(redirected.status).toBe(200)
+      expect(redirected.text).toContain('Sign in')
+
+      // Direct /__cormi/loader call reports the redirect header too
+      const loaderRedirect = await user.loader('admin', '/admin')
+      expect(loaderRedirect.redirect).toBe('/login')
+
+      // Visiting / renders unauthenticated home state with hydrated loaderData
+      const homeAnon = await user.visit('/')
+      expect(homeAnon.status).toBe(200)
+      expect(homeAnon.loaderData.index).toEqual({ user: null })
+      expect(homeAnon.text).toContain('Not signed in')
+
+      // Sign in via API, then visit / and /admin
+      await user.api.post('/api/login', { name: 'alice', password: 'cormi' })
+
+      const homeSignedIn = await user.visit('/')
+      expect(homeSignedIn.loaderData.index).toEqual({ user: { name: 'alice', role: 'admin' } })
+      expect(homeSignedIn.text).toContain('Signed in as alice (admin)')
+
+      const adminPage = await user.visit('/admin')
+      expect(adminPage.redirects).toEqual([])
+      expect(adminPage.url).toBe('/admin')
+      expect(adminPage.loaderData.admin).toEqual({ name: 'alice' })
+      expect(adminPage.text).toContain('Admin of alice')
+
+      // Fast-forward 7 days: session expires and /admin redirects back to /login
+      await app.clock.advance('7d')
+      const expiredVisit = await user.visit('/admin')
+      expect(expiredVisit.redirects).toEqual(['/login'])
+      expect(expiredVisit.url).toBe('/login')
+    } finally {
+      await app.close()
+    }
+  })
 })

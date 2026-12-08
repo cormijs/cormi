@@ -1,5 +1,5 @@
 import { type Clock, settle, start, type StartOptions, stop, type TestClock } from '@cormijs/core'
-import { type ApiClient, createApiClient } from '@cormijs/runtime'
+import { type ApiClient, createApiClient, LOADER_ENDPOINT, REDIRECT_HEADER } from '@cormijs/runtime'
 import type { Context } from 'cordis'
 import './http.ts'
 
@@ -121,6 +121,39 @@ export interface TestSessionOptions {
   origin?: string
 }
 
+export interface TestPage {
+  /** Final pathname + search after following any redirects. */
+  readonly url: string
+  /** HTTP status code of the final response. */
+  readonly status: number
+  /** Redirect locations followed before reaching `url`. */
+  readonly redirects: string[]
+  /** Raw HTML document returned by the app. */
+  readonly html: string
+  /** Visible text extracted from the rendered page markup, with normalized whitespace. */
+  readonly text: string
+  /** Deserialized React Router / SSR hydration `loaderData`, if present. */
+  readonly loaderData: Record<string, any>
+  /** Deserialized SSR hydration `errors`, if present. */
+  readonly errors: Record<string, any> | null
+  /** Underlying final `Response`. */
+  readonly response: globalThis.Response
+}
+
+export interface TestLoaderResult<T = any> {
+  readonly status: number
+  readonly redirect?: string
+  readonly data?: T
+  readonly response: globalThis.Response
+}
+
+export interface VisitOptions {
+  /** Maximum number of 3xx redirects to follow (default `10`; set `0` to disable). */
+  maxRedirects?: number
+  /** Extra request headers merged onto the page request. */
+  headers?: HeadersInit
+}
+
 export interface TestSession {
   /** Clock-aware cookie jar for this simulated client. */
   readonly cookies: CookieJar
@@ -128,6 +161,16 @@ export interface TestSession {
   fetch(input: string | URL | globalThis.Request, init?: RequestInit): Promise<globalThis.Response>
   /** End-to-end typed RPC client wired to `session.fetch`. */
   readonly api: ApiClient
+  /**
+   * Visit a page route in-process (SSR + server loaders + redirect following),
+   * returning the final URL, rendered HTML/text, and hydrated `loaderData`.
+   */
+  visit(path: string, options?: VisitOptions): Promise<TestPage>
+  /**
+   * Call a route's server `loader` via `/__cormi/loader` in-process with this
+   * session's cookies, returning parsed JSON or the redirect target.
+   */
+  loader<T = any>(routeId: string, url?: string, base?: string): Promise<TestLoaderResult<T>>
   /**
    * Run client-side code (e.g. React Router loaders, `fetchLoader`, `@cormijs/plugin-request`)
    * with `globalThis.fetch` temporarily bound to `session.fetch`.
@@ -219,6 +262,59 @@ export async function createApp(options: CreateAppOptions = {}): Promise<TestApp
 
     const api = createApiClient({ fetch: sessionFetch })
 
+    const visit = async (path: string, visitOptions: VisitOptions = {}): Promise<TestPage> => {
+      const maxRedirects = visitOptions.maxRedirects ?? 10
+      const redirects: string[] = []
+      let currentUrl = new URL(path, origin)
+      let response!: globalThis.Response
+
+      for (let hop = 0; hop <= maxRedirects; hop++) {
+        const headers = new Headers(visitOptions.headers)
+        if (!headers.has('accept')) headers.set('accept', 'text/html')
+        response = await sessionFetch(currentUrl, { headers })
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location')
+          if (!location || hop === maxRedirects) break
+          redirects.push(location)
+          currentUrl = new URL(location, currentUrl)
+          continue
+        }
+        break
+      }
+
+      const html = await response.text()
+      const hydration = parseHydrationData(html)
+      return {
+        url: currentUrl.pathname + currentUrl.search,
+        status: response.status,
+        redirects,
+        html,
+        text: extractVisibleText(html),
+        loaderData: hydration.loaderData,
+        errors: hydration.errors,
+        response,
+      }
+    }
+
+    const loader = async <T = any>(routeId: string, url = '/', base = '/'): Promise<TestLoaderResult<T>> => {
+      const endpoint = `${base.replace(/\/$/, '')}/${LOADER_ENDPOINT}?route=${encodeURIComponent(routeId)}&url=${encodeURIComponent(url)}`
+      const response = await sessionFetch(endpoint, { headers: { accept: 'application/json' } })
+      const redirect = response.headers.get(REDIRECT_HEADER) ?? undefined
+      if (redirect || response.status === 204) {
+        return { status: response.status, redirect, response }
+      }
+      const text = await response.text()
+      let data: T | undefined
+      if (text) {
+        try {
+          data = JSON.parse(text) as T
+        } catch {
+          data = text as unknown as T
+        }
+      }
+      return { status: response.status, data, response }
+    }
+
     const withFetch = async <T>(fn: () => Promise<T> | T): Promise<T> => {
       const previous = globalThis.fetch
       globalThis.fetch = sessionFetch as typeof globalThis.fetch
@@ -229,7 +325,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<TestApp
       }
     }
 
-    return { cookies, fetch: sessionFetch, api, withFetch }
+    return { cookies, fetch: sessionFetch, api, visit, loader, withFetch }
   }
 
   return {
@@ -242,4 +338,38 @@ export async function createApp(options: CreateAppOptions = {}): Promise<TestApp
       return stop(ctx)
     },
   }
+}
+
+const HYDRATION_RE = /window\.__staticRouterHydrationData\s*=\s*JSON\.parse\(("(?:\\.|[^"\\])*")\)/
+
+function parseHydrationData(html: string): { loaderData: Record<string, any>; errors: Record<string, any> | null } {
+  const match = HYDRATION_RE.exec(html)
+  if (!match) return { loaderData: {}, errors: null }
+  try {
+    const parsed = JSON.parse(JSON.parse(match[1]))
+    return {
+      loaderData: parsed?.loaderData ?? {},
+      errors: parsed?.errors ?? null,
+    }
+  } catch {
+    return { loaderData: {}, errors: null }
+  }
+}
+
+function extractVisibleText(html: string): string {
+  const rootMatch = /<div\s+id=["']root["'][^>]*>([\s\S]*?)<\/div>\s*<script/i.exec(html)
+  const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html)
+  const snippet = rootMatch?.[1] ?? bodyMatch?.[1] ?? html
+  return snippet
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, '\'')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
