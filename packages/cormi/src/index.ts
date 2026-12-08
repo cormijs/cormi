@@ -11,6 +11,7 @@ export {
   type ApiRouteInfo,
   type ApiRouteStatus,
   ApiRoutes,
+  CookieJar,
   type CookieOptions,
   createApp,
   type CreateAppOptions,
@@ -37,6 +38,8 @@ export {
   type State,
   Static,
   type TestApp,
+  type TestSession,
+  type TestSessionOptions,
   toRequest,
 } from '@cormijs/server'
 export {

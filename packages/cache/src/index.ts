@@ -89,14 +89,22 @@ export class MemoryCache extends Cache {
     super(ctx)
     // the expired keys that are not read again
     ctx.effect(() => {
+      const clock = ctx.get('clock')
+      if (clock) {
+        return clock.setInterval(() => this._sweep(), 60_000)
+      }
       const timer = setInterval(() => this._sweep(), 60_000)
       timer.unref()
       return () => clearInterval(timer)
     }, 'sweep the cache')
   }
 
+  private _now() {
+    return this.ctx.get('clock')?.now() ?? Date.now()
+  }
+
   private _sweep() {
-    const now = Date.now()
+    const now = this._now()
     for (const entries of this._tables.values()) {
       for (const [key, entry] of entries) {
         if (entry.expire! <= now) entries.delete(key)
@@ -114,7 +122,7 @@ export class MemoryCache extends Cache {
     const entries = this._tables.get(table)
     const entry = entries?.get(key)
     if (!entry) return
-    if (entry.expire! <= Date.now()) {
+    if (entry.expire! <= this._now()) {
       entries!.delete(key)
       return
     }
@@ -129,7 +137,7 @@ export class MemoryCache extends Cache {
   async set<K extends TableName>(table: K, key: string, value: Tables[K], maxAge?: number) {
     const text = serialize(value, maxAge)
     if (text === undefined) return this.delete(table, key)
-    this._table(table).set(key, { value: text, expire: maxAge === undefined ? undefined : Date.now() + maxAge })
+    this._table(table).set(key, { value: text, expire: maxAge === undefined ? undefined : this._now() + maxAge })
   }
 
   async delete(table: TableName, key: string) {
@@ -147,7 +155,7 @@ export class MemoryCache extends Cache {
   async increment(table: TableName, key: string, delta = 1, maxAge?: number) {
     const entry = this._entry(table, key)
     if (!entry) {
-      this._table(table).set(key, { value: String(delta), expire: maxAge === undefined ? undefined : Date.now() + maxAge })
+      this._table(table).set(key, { value: String(delta), expire: maxAge === undefined ? undefined : this._now() + maxAge })
       return delta
     }
     const value = Number(JSON.parse(entry.value)) + delta

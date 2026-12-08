@@ -39,18 +39,31 @@ export class DatabaseCache extends Cache {
     }, { primary: ['table', 'key'] })
     // the expired rows that are not read again
     ctx.effect(() => {
-      const timer = setInterval(() => {
-        ctx.database.remove(TABLE, { expire: { $lte: new Date() } }).catch(error => ctx.logger('cache').warn(error))
-      }, 10 * 60_000)
+      const sweep = () => {
+        ctx.database.remove(TABLE, { expire: { $lte: this._date() } }).catch(error => ctx.logger('cache').warn(error))
+      }
+      const clock = ctx.get('clock')
+      if (clock) {
+        return clock.setInterval(sweep, 10 * 60_000)
+      }
+      const timer = setInterval(sweep, 10 * 60_000)
       timer.unref()
       return () => clearInterval(timer)
     }, 'sweep the cache')
   }
 
+  private _now() {
+    return this.ctx.get('clock')?.now() ?? Date.now()
+  }
+
+  private _date() {
+    return new Date(this._now())
+  }
+
   private async _row(table: string, key: string) {
     const [row] = await this.ctx.database.get(TABLE, { table, key })
     if (!row) return
-    if (row.expire && +row.expire <= Date.now()) {
+    if (row.expire && +row.expire <= this._now()) {
       await this.delete(table, key)
       return
     }
@@ -65,7 +78,7 @@ export class DatabaseCache extends Cache {
   async set<K extends TableName>(table: K, key: string, value: Tables[K], maxAge?: number) {
     const text = serialize(value, maxAge)
     if (text === undefined) return this.delete(table, key)
-    const expire = maxAge === undefined ? null : new Date(Date.now() + maxAge)
+    const expire = maxAge === undefined ? null : new Date(this._now() + maxAge)
     await this.ctx.database.upsert(TABLE, [{ table, key, value: text, expire }])
   }
 
@@ -79,7 +92,7 @@ export class DatabaseCache extends Cache {
 
   async keys(table: TableName) {
     const rows = await this.ctx.database.get(TABLE, { table }, ['key', 'expire'])
-    const now = Date.now()
+    const now = this._now()
     return rows.filter(row => !row.expire || +row.expire > now).map(row => row.key)
   }
 

@@ -47,7 +47,7 @@ export function apply(ctx: Context, config: Config) {
   ctx.middleware.use(async (request, { ip }, next) => {
     if (methods && !methods.includes(request.method)) return next()
     const client = (config.trustProxy && request.headers.get('x-forwarded-for')?.split(',')[0].trim()) || ip
-    const now = Date.now()
+    const now = ctx.get('clock')?.now() ?? Date.now()
     const window = Math.floor(now / config.window)
     const reset = (window + 1) * config.window - now
     const count = await ctx.cache.increment('rate-limit', `${config.path}:${client}:${window}`, 1, reset)
