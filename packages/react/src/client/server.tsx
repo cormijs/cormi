@@ -97,7 +97,9 @@ export function createRequestHandler(ctx: Context): RequestHandler {
       )
       await stream.allReady
       const content = await new Response(stream).text()
-      const head = renderToStaticMarkup(<>{inserted.map((callback, index) => <Fragment key={index}>{callback()}</Fragment>)}</>)
+      const head = inserted.length
+        ? renderToStaticMarkup(<>{inserted.map((callback, index) => <Fragment key={index}>{callback()}</Fragment>)}</>)
+        : ''
       return { status: context.statusCode, content, head, body: renderHydrationData(context) }
     },
   }

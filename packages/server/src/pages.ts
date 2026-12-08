@@ -57,11 +57,19 @@ export function Pages(ctx: Context, config: Pages.Config) {
 
   ctx.inject(['server'], (ctx) => {
     let assets: Promise<Assets> | undefined
+    let cachedMarkup: Promise<string> | undefined
 
     const render = async (req: ServerRequest): Promise<Response> => {
       const { cormi, bundler, html } = ctx
       if (!bundler.ready) {
         return new Response(STARTING, { status: 503, headers: { 'content-type': 'text/html; charset=utf-8', 'retry-after': '1' } })
+      }
+      if (!config.ssr && cormi.mode === 'start' && !html.hasTransforms) {
+        const markup = await (cachedMarkup ??= getAssets(ctx).then(a => html.render(a)))
+        return new Response(markup, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        })
       }
       const url = new URL(req.url, getOrigin(req))
       let result: RenderResult | undefined

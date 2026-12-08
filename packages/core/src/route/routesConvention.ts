@@ -1,5 +1,5 @@
-import { lstatSync, readdirSync } from 'node:fs'
-import { extname, relative, resolve } from 'node:path'
+import { readdirSync } from 'node:fs'
+import { relative, resolve } from 'node:path'
 import { isDirectory, winPath } from '../utils/path.ts'
 import { defineRoutes, type DefineRoute } from './defineRoutes.ts'
 import { byLongestFirst, createRouteId, isRouteModuleFile } from './utils.ts'
@@ -25,16 +25,20 @@ export function getConventionRoutes(opts: { base: string; prefix?: string; exclu
   })
 
   const routeIds = Object.keys(files).sort(byLongestFirst)
+  const routeIdSet = new Set(routeIds)
   const parentToChildrenMap = new Map<string, string[]>()
-  routeIds.forEach((id) => {
-    const prefix = `${id}/`
-    routeIds
-      .filter(childId => childId.startsWith(prefix) && childId !== id)
-      .forEach((childId) => {
-        if (!parentToChildrenMap.has(id)) parentToChildrenMap.set(id, [])
-        parentToChildrenMap.get(id)!.push(childId)
-      })
-  })
+  for (const childId of routeIds) {
+    let slash = childId.lastIndexOf('/')
+    while (slash > 0) {
+      const parentId = childId.slice(0, slash)
+      if (routeIdSet.has(parentId)) {
+        let list = parentToChildrenMap.get(parentId)
+        if (!list) parentToChildrenMap.set(parentId, list = [])
+        list.push(childId)
+      }
+      slash = childId.lastIndexOf('/', slash - 1)
+    }
+  }
 
   function defineNestedRoutes(defineRoute: DefineRoute, parentId?: string) {
     const childRouteIds = parentId ? parentToChildrenMap.get(parentId) || [] : routeIds
@@ -56,14 +60,13 @@ export function getConventionRoutes(opts: { base: string; prefix?: string; exclu
 }
 
 function visitFiles(opts: { dir: string; visitor: (file: string) => void; baseDir?: string }): void {
-  opts.baseDir = opts.baseDir || opts.dir
-  for (const filename of readdirSync(opts.dir)) {
-    const file = resolve(opts.dir, filename)
-    const stat = lstatSync(file)
-    if (stat.isDirectory()) {
-      visitFiles({ ...opts, dir: file })
-    } else if (stat.isFile()) {
-      opts.visitor(relative(opts.baseDir, file))
+  const baseDir = opts.baseDir || opts.dir
+  for (const dirent of readdirSync(opts.dir, { withFileTypes: true })) {
+    const file = resolve(opts.dir, dirent.name)
+    if (dirent.isDirectory()) {
+      visitFiles({ dir: file, visitor: opts.visitor, baseDir })
+    } else if (dirent.isFile()) {
+      opts.visitor(relative(baseDir, file))
     }
   }
 }

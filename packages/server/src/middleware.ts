@@ -77,7 +77,12 @@ export function toResponse(res: ServerResponse) {
 
 /** A response whose headers a middleware can change: those of `fetch()` or `Response.redirect()` are immutable. */
 function toMutable(response: Response) {
-  return new Response(response.body, response)
+  try {
+    response.headers.delete('x-cormi-mut-probe')
+    return response
+  } catch {
+    return new Response(response.body, response)
+  }
 }
 
 function matches(path: string, pathname: string) {
@@ -93,15 +98,19 @@ export class MiddlewareService extends Service {
   static inject = ['server']
 
   private _entries: Entry[] = []
+  private _scopedCount = 0
 
   constructor(ctx: Context) {
     super(ctx, 'middleware')
     ctx.server.use(async (req, res, next) => {
-      const entries = this._entries.filter(entry => matches(entry.path, req.path))
+      const all = this._entries
+      if (!all.length) return next()
+      const entries = this._scopedCount ? all.filter(entry => matches(entry.path, req.path)) : all
       if (!entries.length) return next()
       const { request, state, ip } = getRequestContext(req)
+      const reqCtx: RequestContext = { state, ip }
       const run = async (index: number): Promise<Response> => {
-        if (index < entries.length) return entries[index].middleware(request, { state, ip }, () => run(index + 1).then(toMutable))
+        if (index < entries.length) return entries[index].middleware(request, reqCtx, () => run(index + 1).then(toMutable))
         await next()
         return toResponse(res)
       }
@@ -122,8 +131,10 @@ export class MiddlewareService extends Service {
     return this.ctx.effect(() => {
       const index = this._entries.findIndex(item => item.order > entry.order)
       this._entries.splice(index < 0 ? this._entries.length : index, 0, entry)
+      if (entry.path !== '/') this._scopedCount++
       return () => {
         this._entries = this._entries.filter(item => item !== entry)
+        if (entry.path !== '/') this._scopedCount--
       }
     }, `ctx.middleware.use(${entry.path === '/' ? '' : JSON.stringify(entry.path)})`)
   }

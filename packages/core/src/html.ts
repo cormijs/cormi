@@ -67,6 +67,10 @@ export class Html extends Service {
     return this._register(this._transforms, transform, 'ctx.html.transform()')
   }
 
+  get hasTransforms() {
+    return this._transforms.size > 0
+  }
+
   async render(options: Html.RenderOptions = {}) {
     const { config } = this
     const head = [
